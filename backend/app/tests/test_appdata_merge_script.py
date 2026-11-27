@@ -176,3 +176,63 @@ def test_안전백업은_DB_마다_최근_N개만_남긴다(box):
     assert len(left) == 3, left                                # 기본 3개 — 방금 만든 사본이 그 안에 든다
     assert left[:2] == ["m.db.pre-merge-20261104-000000Z", "m.db.pre-merge-20261105-000000Z"]
     assert left[2] > "m.db.pre-merge-20261105-000000Z", left   # 셋째는 방금 만든 사본
+
+
+# ── 조용한 성공(materialtwinweb-f1, 11-27) — 원본을 immutable 로 열면 -wal 을 읽지 않는다 ──────────────────────────
+
+
+def _merge(src: Path, dst: Path) -> subprocess.CompletedProcess:
+    return subprocess.run([sys.executable, str(APPT / "_materialtwin_merge.py"), str(src), str(dst)],
+                          capture_output=True, text=True, timeout=60)
+
+
+def test_원본_옆에_wal_이_있으면_빈_원본으로_성공하지_않고_멈춘다(tmp_path):
+    """씨앗이 -wal 에만 있으면 표가 0개로 보여 PLAN 을 모두 건너뛰고 summary {} · 종료 0 이었다."""
+    live = tmp_path / "live.db"
+    app = sqlite3.connect(live)                                 # 앱이 쥐고 있다 — 표와 행이 -wal 에만 있다
+    app.execute("PRAGMA journal_mode=WAL")
+    app.execute("PRAGMA wal_autocheckpoint=0")
+    app.execute("CREATE TABLE material (id INTEGER PRIMARY KEY, name TEXT)")
+    app.executemany("INSERT INTO material (name) VALUES (?)", [(f"m{i}",) for i in range(50)])
+    app.commit()
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    shutil.copy(live, stage / "m.db")                           # 날 복사 — 백업 API 가 아니다
+    shutil.copy(str(live) + "-wal", stage / "m.db-wal")
+    app.close()
+    dst = tmp_path / "dst.db"
+    _db(dst, 1)
+
+    r = _merge(stage / "m.db", dst)
+
+    assert r.returncode != 0, f"-wal 을 못 읽었는데 성공으로 끝났다: {r.stdout}"
+    assert "-wal" in r.stderr, r.stderr
+
+
+def test_표가_하나도_없는_원본은_멈춘다(tmp_path):
+    src = tmp_path / "empty.db"
+    c = sqlite3.connect(src)
+    c.execute("PRAGMA user_version=1")                          # 머리만 있는 빈 DB
+    c.commit()
+    c.close()
+    dst = tmp_path / "dst.db"
+    _db(dst, 1)
+
+    r = _merge(src, dst)
+
+    assert r.returncode != 0, r.stdout
+    assert "표가 하나도 없다" in r.stderr, r.stderr
+
+
+def test_materialtwin_이_아닌_DB_는_PLAN_표가_없어도_성공으로_둔다(tmp_path):
+    """병합 스크립트는 스냅숏의 모든 *.db 에 병합기를 부른다 — 리스크 · StepForge DB 가 매번 실패로 찍히면 안 된다."""
+    src = tmp_path / "risk.db"
+    _db(src, 3)                                                 # 표 t 하나 — PLAN 에 없는 표
+    dst = tmp_path / "risk_live.db"
+    _db(dst, 3)
+
+    r = _merge(src, dst)
+
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert '"summary": {}' in r.stdout
+    assert "materialtwin DB 가 아니라" in r.stderr, r.stderr

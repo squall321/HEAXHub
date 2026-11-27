@@ -2,6 +2,7 @@
 # id 는 정수 autoincrement 라 dev/cae00 에서 같은 id 가 다른 행일 수 있다 → 자연키로 대응행을
 # 찾고, 없으면 새로 INSERT(새 id 부여) + 자식의 FK 를 그 새 id 로 재매핑한다. cae00 기존 행은 유지.
 # 사용: python3 _materialtwin_merge.py <src.db(dev)> <dst.db(cae00 운영)>
+import os
 import sqlite3
 import sys, json
 
@@ -500,6 +501,14 @@ def cols_of(cur, t):
 def main():
     # immutable — staging 사본은 아무도 쓰지 않는다. mode=ro 만이면 WAL 모드 DB 를 열며 staging 에 -wal · -shm 을 만들고, 그것이
     # 비-DB 시드로 운영 DB 옆에 심겼다(10-17 cae00 리뷰 X1). 스냅샷은 백업 API 로 만들어 -wal 이 없다(appdata-to-drive.sh).
+    # immutable 은 원본 옆 -wal 을 읽지 않는다. 씨앗이 -wal 에만 있으면 표가 0개로 보이고, 아래 PLAN 은 모두 '원본에 없음' 으로
+    # 건너뛰어 summary {} · 종료 0 — 실패가 정상과 똑같이 생겼다(materialtwinweb-f1, 11-27 — 본체 4,096 B · wal 214,272 B). 경고만 하고
+    # 계속하면 본체에 표가 있고 행만 -wal 에 있을 때 여전히 틀린 결과로 성공하므로 멈춘다. 스냅숏은 백업 API 라 -wal 이 없어야 한다.
+    wal = SRC + "-wal"
+    if os.path.exists(wal) and os.path.getsize(wal) > 0:
+        print(f"✗ 원본 옆에 -wal({os.path.getsize(wal)} B)이 있다 — immutable 로는 그 안의 쓰기를 못 읽어 빈 원본으로 병합된다. "
+              f"병합하지 않았다. 원본을 백업 API(sqlite3 .backup)로 다시 만들어 넣어라", file=sys.stderr)
+        sys.exit(2)
     s = sqlite3.connect(f"file:{SRC}?mode=ro&immutable=1", uri=True); s.row_factory = sqlite3.Row
     d = sqlite3.connect(DST); d.execute("PRAGMA foreign_keys=OFF")  # 재매핑 중 임시 OFF, 끝나고 검증
     dc = d.cursor(); sc = s.cursor()
@@ -524,6 +533,7 @@ def main():
     key_moves: list[dict] = []
     key_move_misses: list[dict] = []
 
+    found = 0   # 원본에 있던 PLAN 표 수 — 0 이면 아래에서 가린다
     for table, natkey, fks in PLAN:
         # src/dst 에 테이블 없으면 skip.
         # ⚠ 조용히 넘기면 안 된다. 운영 DB 에 표가 없는 흔한 이유는 '앱이 아직 새 마이그레이션을
@@ -533,6 +543,7 @@ def main():
         # 몇 행이 안 갔는지와 무엇을 하면 되는지를 말한다.
         if not sc.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
             continue   # 원본에 없음 = 그 앱이 아직 그 기능을 안 쓴다(정상)
+        found += 1
         if not dc.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
             n = sc.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
             print(f"[skip] {table}: 운영 DB 에 표가 없어 {n}행을 넘겼다 "
@@ -810,6 +821,15 @@ def main():
                 remap[table][src_id] = dc.lastrowid
                 added += 1
         summary[table] = {"added": added, "matched": matched}
+
+    if not found:
+        # appdata-merge-from-drive.sh 는 스냅숏의 모든 *.db 에 이 병합기를 부른다 — 다른 앱 DB(리스크 · StepForge 등)는 PLAN 표가 없는
+        # 것이 정상이라 실패로 두지 않는다. 표가 하나도 없는 원본만 '비었거나 못 읽었다' 로 멈춘다.
+        n_tables = sc.execute("SELECT count(*) FROM sqlite_master WHERE type='table'").fetchone()[0]
+        if n_tables == 0:
+            print("✗ 원본에 표가 하나도 없다 — 빈 DB 이거나 읽지 못했다. 병합하지 않았다", file=sys.stderr)
+            sys.exit(2)
+        print(f"· 원본에 PLAN 표가 하나도 없다(표 {n_tables}개) — materialtwin DB 가 아니라 병합할 것이 없다", file=sys.stderr)
 
     d.commit()
     # FK 무결성 검증
